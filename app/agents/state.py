@@ -1,5 +1,4 @@
 from dataclasses import dataclass, field
-from typing import Any
 
 
 @dataclass
@@ -21,8 +20,18 @@ class AgentState:
     # The user's numbered selection, linked to the original request.
     chosen_task_id: int | None = None
 
-    # Only the fields the user wants to change.
+    # Only the fields the user wants to change or create.
     proposed_changes: dict = field(default_factory=dict)
+
+    # Rich NLU extraction & filtering metadata.
+    parsed_task: dict = field(default_factory=dict)
+    filter_criteria: dict = field(default_factory=dict)
+    nlu_source: str = "rules"
+
+    # Conversational context for follow-ups.
+    conversation_history: list = field(default_factory=list)
+    last_task_id: int | None = None
+    last_task_title: str | None = None
 
     # Approval workflow.
     approval_required: bool = False
@@ -30,5 +39,9 @@ class AgentState:
 
     # Used when clarification is needed.
     clarification_required: bool = False
+
+    # Guardrails & error reporting.
+    step_count: int = 0
+    error_message: str | None = None
 
     response: str = ""

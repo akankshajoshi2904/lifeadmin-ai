@@ -1,23 +1,38 @@
-
+from dataclasses import fields
 import uuid
 
 from app.agents.approval import approve_action, reject_action
 from app.agents.state import AgentState
 from app.tools.task_tools import (
-    create_task_tool,
+    clear_task_due_date_tool,
     complete_task_tool,
+    create_task_tool,
+    delete_task_tool,
     reopen_task_tool,
     update_task_tool,
-    delete_task_tool,
 )
+
+_STATE_FIELD_NAMES = {f.name for f in fields(AgentState)}
+
+
+def _coerce_state(state) -> AgentState:
+    if isinstance(state, AgentState):
+        return state
+    if isinstance(state, dict):
+        filtered = {k: v for k, v in state.items() if k in _STATE_FIELD_NAMES}
+        return AgentState(**filtered)
+    raise TypeError("Invalid agent state object.")
 
 
 def prepare_request(
     user_request: str,
     session_id: str | None = None,
     chosen_task_id: int | None = None,
+    conversation_history: list | None = None,
+    last_task_id: int | None = None,
+    last_task_title: str | None = None,
 ):
-    """Prepare a request with a valid session and optional chosen task."""
+    """Prepare a request with a valid session, optional chosen task, and context."""
     if session_id is None:
         session_id = f"test-{uuid.uuid4()}"
 
@@ -28,6 +43,9 @@ def prepare_request(
         user_request=user_request,
         session_id=session_id,
         chosen_task_id=chosen_task_id,
+        conversation_history=list(conversation_history or []),
+        last_task_id=last_task_id,
+        last_task_title=last_task_title,
         approved=False,
     )
 
@@ -38,9 +56,7 @@ def prepare_request(
 
 def approve_request(state):
     """Approve only an action prepared for approval."""
-    agent_state = (
-        AgentState(**state) if isinstance(state, dict) else state
-    )
+    agent_state = _coerce_state(state)
 
     if not agent_state.approval_required:
         raise ValueError("There is no pending action to approve.")
@@ -61,17 +77,13 @@ def approve_request(state):
 
 def reject_request(state):
     """Reject the prepared action without modifying a task."""
-    agent_state = (
-        AgentState(**state) if isinstance(state, dict) else state
-    )
+    agent_state = _coerce_state(state)
     return reject_action(agent_state)
 
 
 def execute_approved_request(state):
     """Execute exactly the action and task that received approval."""
-    agent_state = (
-        AgentState(**state) if isinstance(state, dict) else state
-    )
+    agent_state = _coerce_state(state)
 
     if not agent_state.approved or not agent_state.approval_required:
         raise ValueError("The action has not been approved.")
@@ -97,8 +109,13 @@ def execute_approved_request(state):
             due_date=changes.get("due_date"),
             priority=changes.get("priority", "Medium"),
             session_id=session_id,
+            due_time=changes.get("due_time"),
+            category=changes.get("category"),
+            notes=changes.get("notes"),
+            priority_source=changes.get("priority_source", "user"),
         )
 
+        agent_state.last_task_title = title
         agent_state.response = (
             f"Task created successfully: {title}."
             if created
@@ -112,6 +129,8 @@ def execute_approved_request(state):
         if not complete_task_tool(task_id, session_id):
             raise ValueError("The task could not be completed.")
 
+        agent_state.last_task_id = task_id
+        agent_state.last_task_title = agent_state.selected_task.get("title")
         agent_state.response = "Task completed successfully."
 
     elif intent == "reopen_task":
@@ -121,6 +140,8 @@ def execute_approved_request(state):
         if not reopen_task_tool(task_id, session_id):
             raise ValueError("The task could not be reopened.")
 
+        agent_state.last_task_id = task_id
+        agent_state.last_task_title = agent_state.selected_task.get("title")
         agent_state.response = "Task reopened successfully."
 
     elif intent == "update_task":
@@ -131,18 +152,25 @@ def execute_approved_request(state):
             raise ValueError("No task changes were provided.")
 
         if changes.get("clear_due_date"):
-            updated = update_task_tool(
-                task_id=task_id,
-                session_id=session_id,
-                title=changes.get("title"),
-                priority=changes.get("priority"),
-                status=changes.get("status"),
+            other_fields = any(
+                changes.get(k) is not None
+                for k in ("title", "priority", "status", "due_time", "category", "notes")
             )
-
+            updated = True
+            if other_fields:
+                updated = update_task_tool(
+                    task_id=task_id,
+                    session_id=session_id,
+                    title=changes.get("title"),
+                    priority=changes.get("priority"),
+                    status=changes.get("status"),
+                    due_time=changes.get("due_time"),
+                    category=changes.get("category"),
+                    notes=changes.get("notes"),
+                    priority_source=changes.get("priority_source"),
+                )
             if updated:
-                from app.task_manager import clear_task_due_date
-
-                updated = clear_task_due_date(task_id, session_id)
+                updated = clear_task_due_date_tool(task_id, session_id)
         else:
             updated = update_task_tool(
                 task_id=task_id,
@@ -151,6 +179,10 @@ def execute_approved_request(state):
                 due_date=changes.get("due_date"),
                 priority=changes.get("priority"),
                 status=changes.get("status"),
+                due_time=changes.get("due_time"),
+                category=changes.get("category"),
+                notes=changes.get("notes"),
+                priority_source=changes.get("priority_source"),
             )
 
         if not updated:
@@ -158,6 +190,8 @@ def execute_approved_request(state):
                 "The task could not be updated. It may no longer exist."
             )
 
+        agent_state.last_task_id = task_id
+        agent_state.last_task_title = changes.get("title") or agent_state.selected_task.get("title")
         agent_state.response = "Task updated successfully."
 
     elif intent == "delete_task":
@@ -167,11 +201,15 @@ def execute_approved_request(state):
         if not delete_task_tool(task_id, session_id):
             raise ValueError("The task could not be deleted.")
 
+        if agent_state.last_task_id == task_id:
+            agent_state.last_task_id = None
+            agent_state.last_task_title = None
         agent_state.response = "Task deleted successfully."
 
     else:
         raise ValueError(f"Unsupported approved action: {intent}")
 
+    # Clear approval flags immediately after execution so the same state cannot execute twice.
     agent_state.approval_required = False
     agent_state.approved = False
     agent_state.current_step = "Task executed"

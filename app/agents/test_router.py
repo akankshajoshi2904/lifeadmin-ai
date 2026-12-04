@@ -1,229 +1,148 @@
+import unittest
+from unittest.mock import patch
 
-import os
-import re
-
-from dotenv import load_dotenv
-
-load_dotenv()
-
-VALID_INTENTS = {
-    "create_task",
-    "complete_task",
-    "reopen_task",
-    "update_task",
-    "delete_task",
-    "upcoming_tasks",
-    "review_tasks",
-}
+from app.agents.router import (
+    StructuredNLUOutput,
+    VALID_INTENTS,
+    analyze_user_request,
+    detect_intent,
+    detect_intent_with_rules,
+)
 
 
-def detect_intent_with_rules(user_request: str) -> str:
-    """Identify the requested task action, prioritizing clear intent."""
-    request = re.sub(r"\s+", " ", (user_request or "").strip().lower())
+class TestRouter(unittest.TestCase):
+    def test_valid_intents_include_core_and_extended(self):
+        expected = {
+            "create_task",
+            "complete_task",
+            "reopen_task",
+            "update_task",
+            "delete_task",
+            "upcoming_tasks",
+            "review_tasks",
+            "view_all_tasks",
+            "view_pending_tasks",
+            "view_completed_tasks",
+            "view_overdue_tasks",
+            "filter_tasks",
+            "prioritize_advice",
+            "task_summary",
+            "clarification",
+        }
+        self.assertTrue(expected.issubset(VALID_INTENTS))
 
-    if not request:
-        return "review_tasks"
+    def test_natural_creation_intents(self):
+        cases = [
+            "I have my project submission tomorrow.",
+            "I need to finish my assignment before Friday.",
+            "My interview is next Monday, remind me to prepare.",
+            "I have to pay my electricity bill by the 15th.",
+            "I need to submit my internship application urgently.",
+            "I have a meeting with my professor next Wednesday at 11 AM.",
+            "My exam is in two weeks, I should start preparing.",
+            "I forgot to submit my report yesterday.",
+            "Remind me to call the dentist.",
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertEqual(detect_intent_with_rules(text), "create_task")
 
-    # Explicit creation/reminder language takes priority over task details.
-    creation_starts = (
-        "remind me to ",
-        "remind me about ",
-        "create a task ",
-        "create task ",
-        "add a task ",
-        "add task ",
-        "make a task ",
-        "make a reminder ",
-        "set a reminder ",
-        "new task ",
-        "don't forget to ",
-        "do not forget to ",
-        "remember to ",
-        "need to remember to ",
-    )
-
-    if request.startswith(creation_starts):
-        return "create_task"
-
-    # Explicit additions to a to-do list.
-    if re.search(
-        r"\b(?:add|put|include)\b.+\bto my (?:to-do|todo) list\b",
-        request,
-    ):
-        return "create_task"
-
-    # Delete/remove requests, including conversational wording.
-    if re.search(
-        r"\b(?:delete|remove|erase|discard)\b",
-        request,
-    ) and re.search(
-        r"\b(?:task|reminder|todo|to-do|it|that|this|one|duplicate)\b",
-        request,
-    ):
-        return "delete_task"
-
-    if re.search(
-        r"\b(?:i don't need|i do not need|no longer need)\b.+"
-        r"\b(?:task|reminder|it|that)\b",
-        request,
-    ):
-        return "delete_task"
-
-    # Reopening completed tasks.
-    if re.search(
-        r"\b(?:reopen|uncomplete|undo completion)\b",
-        request,
-    ) or re.search(
-        r"\b(?:mark|set)\b.+\b(?:pending|not done|incomplete)\b",
-        request,
-    ):
-        return "reopen_task"
-
-    # Completing existing tasks.
-    if re.search(
-        r"\b(?:mark|set)\b.+\b(?:as\s+)?(?:completed|complete|done)\b",
-        request,
-    ) or re.search(
-        r"\b(?:complete|finish|check off)\b.+"
-        r"\b(?:task|assignment|todo|to-do)\b",
-        request,
-    ) or re.search(
-        r"\b(?:task|assignment)\b.+\b(?:is done|is finished|is complete)\b",
-        request,
-    ) or re.search(
-        r"\b(?:i have|i've|i just)\s+(?:finished|completed)\b",
-        request,
-    ):
-        return "complete_task"
-
-    # Explicit modifications to an existing task.
-    update_patterns = [
-        r"\b(?:update|edit|modify|rename|reschedule)\b",
-        r"\bchange\b.+\b(?:priority|deadline|due date|title)\b",
-        r"\b(?:raise|lower|increase|decrease)\b.+\bpriority\b",
-        r"\b(?:move|push|shift|postpone|bring forward)\b.+"
-        r"\b(?:deadline|due date|task)\b",
-        r"\bset\b.+\bpriority\b",
-        r"\bmake\b.+\bpriority\b",
-        r"\bchange\b.+\bpriority\b",
-    ]
-
-    if any(re.search(pattern, request) for pattern in update_patterns):
-        return "update_task"
-
-    # Generic task creation language.
-    if re.search(
-        r"\b(?:i need to|i have to|i must|i should|i want to)\b",
-        request,
-    ):
-        return "create_task"
-
-    if re.search(
-        r"\b(?:please|can you|could you)\s+"
-        r"(?:add|create|make|schedule|remember)\b",
-        request,
-    ):
-        return "create_task"
-
-    # Queries about upcoming deadlines.
-    if any(
-        phrase in request
-        for phrase in (
-            "upcoming tasks",
-            "what is due",
-            "what's due",
-            "what is coming up",
-            "what's coming up",
-            "due soon",
-            "tasks due",
-            "deadlines coming up",
-            "what do i need to do next",
+    def test_update_and_complete_intents(self):
+        self.assertEqual(
+            detect_intent_with_rules("Please move my assignment deadline to next Friday."),
+            "update_task",
         )
-    ):
-        return "upcoming_tasks"
-
-    # Requests to view existing tasks.
-    if any(
-        phrase in request
-        for phrase in (
-            "show my tasks",
-            "list my tasks",
-            "review my tasks",
-            "review tasks",
-            "what are my tasks",
-            "what tasks do i have",
-            "how many tasks",
-            "show tasks",
-            "list tasks",
-            "my to-do list",
-            "my todo list",
+        self.assertEqual(
+            detect_intent_with_rules("Make my interview preparation task high priority."),
+            "update_task",
         )
-    ):
-        return "review_tasks"
-
-    # A deadline plus an actionable activity often means task creation.
-    has_deadline = re.search(
-        r"\b(?:by|before|on|tomorrow|tonight|today|"
-        r"next week|next month|this weekend)\b",
-        request,
-    )
-
-    action_verbs = {
-        "pay", "submit", "finish", "complete", "attend",
-        "buy", "send", "prepare", "visit", "go", "call",
-        "email", "study", "renew", "book", "upload",
-        "register", "apply", "meet", "do", "file",
-    }
-
-    words = set(re.findall(r"[a-z']+", request))
-
-    if has_deadline and action_verbs.intersection(words):
-        return "create_task"
-
-    return "review_tasks"
-
-
-def detect_intent(user_request: str) -> str:
-    """Use deterministic rules first and AI for ambiguous requests."""
-    if not user_request or not user_request.strip():
-        return "review_tasks"
-
-    rule_intent = detect_intent_with_rules(user_request)
-
-    # Clear action rules should not be overridden by an AI guess.
-    if rule_intent != "review_tasks":
-        return rule_intent
-
-    if not os.getenv("OPENAI_API_KEY"):
-        return rule_intent
-
-    try:
-        from app.ai_client import ask_ai
-
-        answer = ask_ai(
-            "Classify this request into exactly one category: "
-            "create_task, complete_task, reopen_task, update_task, "
-            "delete_task, upcoming_tasks, review_tasks.\n"
-            "Create means adding a NEW task or reminder.\n"
-            "Update means changing an EXISTING task.\n"
-            "Complete means marking an existing task done.\n"
-            "Reopen means making a completed task pending again.\n"
-            "Delete means removing an existing task.\n"
-            "Upcoming means asking about future deadlines.\n"
-            "Review means viewing or summarizing existing tasks.\n"
-            "If a request starts by asking to be reminded to do "
-            "something, classify it as create_task, even if it also "
-            "mentions a priority or deadline.\n"
-            "Return only the category name.\n\n"
-            f"User request: {user_request}"
+        self.assertEqual(
+            detect_intent_with_rules("Actually, make it high priority."),
+            "update_task",
+        )
+        self.assertEqual(
+            detect_intent_with_rules("Change the deadline to Friday."),
+            "update_task",
+        )
+        self.assertEqual(
+            detect_intent_with_rules("I have completed my project report."),
+            "complete_task",
+        )
+        self.assertEqual(
+            detect_intent_with_rules("I completed that one."),
+            "complete_task",
+        )
+        self.assertEqual(
+            detect_intent_with_rules("Reopen my report task."),
+            "reopen_task",
+        )
+        self.assertEqual(
+            detect_intent_with_rules("Delete my gym task."),
+            "delete_task",
         )
 
-        intent = answer.strip().lower()
+    def test_query_and_prioritization_intents(self):
+        self.assertEqual(
+            detect_intent_with_rules("What are the things I need to finish this week?"),
+            "filter_tasks",
+        )
+        self.assertEqual(
+            detect_intent_with_rules("Show me everything overdue."),
+            "view_overdue_tasks",
+        )
+        self.assertEqual(
+            detect_intent_with_rules("Show completed tasks."),
+            "view_completed_tasks",
+        )
+        self.assertEqual(
+            detect_intent_with_rules("Show my pending tasks."),
+            "view_pending_tasks",
+        )
+        self.assertEqual(
+            detect_intent_with_rules("Show me the remaining tasks."),
+            "view_pending_tasks",
+        )
+        self.assertEqual(
+            detect_intent_with_rules("Which tasks are most urgent?"),
+            "prioritize_advice",
+        )
+        self.assertEqual(
+            detect_intent_with_rules("I have too much work. Help me decide what to do first."),
+            "prioritize_advice",
+        )
+        self.assertEqual(
+            detect_intent_with_rules("Show my three most urgent tasks."),
+            "prioritize_advice",
+        )
 
-        if intent in VALID_INTENTS:
-            return intent
+    @patch("app.agents.router.has_openai_api_key", return_value=True)
+    @patch("app.agents.router.ask_ai_structured")
+    def test_llm_fallback_for_ambiguous_phrase(self, mock_structured, _mock_key):
+        mock_structured.return_value = StructuredNLUOutput(
+            intent="prioritize_advice",
+        )
+        intent = detect_intent("Feeling overwhelmed with everything right now")
+        self.assertEqual(intent, "prioritize_advice")
+        mock_structured.assert_called_once()
 
-    except Exception:
-        pass
+    @patch("app.agents.router.has_openai_api_key", return_value=True)
+    @patch("app.agents.router.ask_ai_structured", side_effect=RuntimeError("timeout"))
+    def test_detect_intent_survives_api_failure(self, _mock_structured, _mock_key):
+        intent = detect_intent("Feeling overwhelmed with everything right now")
+        self.assertEqual(intent, "review_tasks")
 
-    return rule_intent
+    @patch("app.agents.router.has_openai_api_key", return_value=True)
+    @patch("app.agents.router.ask_ai_structured")
+    def test_analyze_user_request_validates_llm_date_deterministically(self, mock_structured, _mock_key):
+        mock_structured.return_value = StructuredNLUOutput(
+            intent="create_task",
+            title="Submit visa form",
+            due_date_text="03/04/2026",
+        )
+        result = analyze_user_request("Handle visa form around 03/04/2026")
+        self.assertTrue(result["date_is_ambiguous"])
+        self.assertIsNone(result["due_date"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

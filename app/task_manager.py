@@ -1,12 +1,18 @@
-
 import os
 from contextlib import contextmanager
+from datetime import date
 
 import psycopg2
 
+from app.agents.task_date_parser import format_date, parse_stored_date
 
 VALID_PRIORITIES = {"Low", "Medium", "High"}
 VALID_STATUSES = {"Pending", "Completed"}
+PRIORITY_RANK = {"High": 1, "Medium": 2, "Low": 3}
+
+
+class DatabaseConnectionError(RuntimeError):
+    """Raised when the database cannot be reached or fails a query safely."""
 
 
 def get_database_url():
@@ -16,6 +22,7 @@ def get_database_url():
     if not database_url:
         try:
             import streamlit as st
+
             database_url = st.secrets.get("DATABASE_URL")
         except Exception:
             database_url = None
@@ -31,11 +38,16 @@ def get_database_url():
 
 def get_connection():
     """Open a PostgreSQL connection."""
-    return psycopg2.connect(
-        get_database_url(),
-        sslmode="require",
-        connect_timeout=10,
-    )
+    try:
+        return psycopg2.connect(
+            get_database_url(),
+            sslmode="require",
+            connect_timeout=10,
+        )
+    except psycopg2.Error as exc:
+        raise DatabaseConnectionError(
+            "Could not connect to the database. Please verify database availability and retry."
+        ) from exc
 
 
 @contextmanager
@@ -45,12 +57,16 @@ def database_connection():
     try:
         with connection:
             yield connection
+    except psycopg2.Error as exc:
+        raise DatabaseConnectionError(
+            "Database operation failed safely; no partial changes were saved."
+        ) from exc
     finally:
         connection.close()
 
 
 def create_tasks_table():
-    """Create the tasks table and its session index if needed."""
+    """Create the tasks table, index, and apply idempotent additive columns."""
     with database_connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -71,16 +87,42 @@ def create_tasks_table():
                 ON tasks (session_id)
                 """
             )
+            # Non-destructive, idempotent additive columns preserving all existing rows.
+            cursor.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS due_time TEXT")
+            cursor.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS category TEXT")
+            cursor.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS notes TEXT")
+            cursor.execute(
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS priority_source TEXT DEFAULT 'user'"
+            )
+            cursor.execute(
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()"
+            )
+            cursor.execute(
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()"
+            )
 
 
 def _require_session_id(session_id):
     if not isinstance(session_id, str) or not session_id.strip():
         raise ValueError("A valid session ID is required.")
-    return session_id
+    return session_id.strip()
+
+
+def _normalize_due_date_input(due_date):
+    if due_date is None:
+        return None
+    if not isinstance(due_date, str) or not due_date.strip():
+        raise ValueError("Use a valid date or None.")
+    parsed = parse_stored_date(due_date.strip())
+    if parsed is None:
+        raise ValueError(f"Invalid due date format: '{due_date}'.")
+    return format_date(parsed)
 
 
 def task_exists(title, due_date, session_id):
     session_id = _require_session_id(session_id)
+    normalized_title = (title or "").strip()
+    normalized_due = _normalize_due_date_input(due_date) if due_date else None
 
     with database_connection() as connection:
         with connection.cursor() as cursor:
@@ -88,18 +130,27 @@ def task_exists(title, due_date, session_id):
                 """
                 SELECT id
                 FROM tasks
-                WHERE title = %s
+                WHERE LOWER(TRIM(title)) = LOWER(TRIM(%s))
                   AND due_date IS NOT DISTINCT FROM %s
                   AND status = 'Pending'
                   AND session_id = %s
                 LIMIT 1
                 """,
-                (title, due_date, session_id),
+                (normalized_title, normalized_due, session_id),
             )
             return cursor.fetchone() is not None
 
 
-def add_task(title, due_date=None, priority="Low", session_id=None):
+def add_task(
+    title,
+    due_date=None,
+    priority="Medium",
+    session_id=None,
+    due_time=None,
+    category=None,
+    notes=None,
+    priority_source="user",
+):
     session_id = _require_session_id(session_id)
 
     if not isinstance(title, str) or not title.strip():
@@ -109,6 +160,11 @@ def add_task(title, due_date=None, priority="Low", session_id=None):
         raise ValueError("Priority must be Low, Medium, or High.")
 
     title = title.strip()
+    due_date = _normalize_due_date_input(due_date) if due_date else None
+    due_time = due_time.strip() if isinstance(due_time, str) and due_time.strip() else None
+    category = category.strip() if isinstance(category, str) and category.strip() else None
+    notes = notes.strip() if isinstance(notes, str) and notes.strip() else None
+    priority_source = priority_source if priority_source in {"user", "ai_suggested", "default"} else "user"
 
     if task_exists(title, due_date, session_id):
         return False
@@ -117,13 +173,32 @@ def add_task(title, due_date=None, priority="Low", session_id=None):
         with connection.cursor() as cursor:
             cursor.execute(
                 """
-                INSERT INTO tasks (title, due_date, priority, session_id)
-                VALUES (%s, %s, %s, %s)
+                INSERT INTO tasks (title, due_date, priority, session_id, due_time, category, notes, priority_source)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """,
-                (title, due_date, priority, session_id),
+                (title, due_date, priority, session_id, due_time, category, notes, priority_source),
             )
 
     return True
+
+
+def _sort_task_rows(rows):
+    """Sort task tuples by status (Pending first), chronological due_date, and priority."""
+
+    def sort_key(row):
+        due_str = row[2] if len(row) > 2 else None
+        priority = row[3] if len(row) > 3 else "Medium"
+        status = row[4] if len(row) > 4 else "Pending"
+        parsed = parse_stored_date(due_str)
+        return (
+            0 if str(status) == "Pending" else 1,
+            0 if parsed is not None else 1,
+            parsed or date.max,
+            PRIORITY_RANK.get(priority, 4),
+            row[0] if len(row) > 0 else 0,
+        )
+
+    return sorted(rows, key=sort_key)
 
 
 def get_tasks(session_id):
@@ -133,22 +208,14 @@ def get_tasks(session_id):
         with connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT id, title, due_date, priority, status
+                SELECT id, title, due_date, priority, status, due_time, category, notes, priority_source
                 FROM tasks
                 WHERE session_id = %s
-                ORDER BY
-                    CASE priority
-                        WHEN 'High' THEN 1
-                        WHEN 'Medium' THEN 2
-                        WHEN 'Low' THEN 3
-                        ELSE 4
-                    END,
-                    CASE WHEN due_date IS NULL THEN 1 ELSE 0 END,
-                    due_date
                 """,
                 (session_id,),
             )
-            return cursor.fetchall()
+            rows = cursor.fetchall()
+            return _sort_task_rows(rows)
 
 
 def update_task_status(task_id, status, session_id):
@@ -162,7 +229,7 @@ def update_task_status(task_id, status, session_id):
             cursor.execute(
                 """
                 UPDATE tasks
-                SET status = %s
+                SET status = %s, updated_at = NOW()
                 WHERE id = %s AND session_id = %s
                 """,
                 (status, task_id, session_id),
@@ -177,6 +244,10 @@ def update_task_details(
     due_date=None,
     priority=None,
     status=None,
+    due_time=None,
+    category=None,
+    notes=None,
+    priority_source=None,
 ):
     """Update supplied task fields without changing other fields."""
     session_id = _require_session_id(session_id)
@@ -191,16 +262,31 @@ def update_task_details(
         values.append(title.strip())
 
     if due_date is not None:
-        if not isinstance(due_date, str) or not due_date.strip():
-            raise ValueError("Use a valid date or None to clear the deadline.")
+        normalized_due = _normalize_due_date_input(due_date)
         fields.append("due_date = %s")
-        values.append(due_date.strip())
+        values.append(normalized_due)
+
+    if due_time is not None:
+        fields.append("due_time = %s")
+        values.append(due_time.strip() if isinstance(due_time, str) and due_time.strip() else None)
 
     if priority is not None:
         if priority not in VALID_PRIORITIES:
             raise ValueError("Priority must be Low, Medium, or High.")
         fields.append("priority = %s")
         values.append(priority)
+
+    if priority_source is not None:
+        fields.append("priority_source = %s")
+        values.append(priority_source)
+
+    if category is not None:
+        fields.append("category = %s")
+        values.append(category.strip() if isinstance(category, str) and category.strip() else None)
+
+    if notes is not None:
+        fields.append("notes = %s")
+        values.append(notes.strip() if isinstance(notes, str) and notes.strip() else None)
 
     if status is not None:
         if status not in VALID_STATUSES:
@@ -211,6 +297,7 @@ def update_task_details(
     if not fields:
         raise ValueError("No changes were provided.")
 
+    fields.append("updated_at = NOW()")
     values.extend([task_id, session_id])
 
     with database_connection() as connection:
@@ -235,7 +322,7 @@ def clear_task_due_date(task_id, session_id):
             cursor.execute(
                 """
                 UPDATE tasks
-                SET due_date = NULL
+                SET due_date = NULL, due_time = NULL, updated_at = NOW()
                 WHERE id = %s AND session_id = %s
                 """,
                 (task_id, session_id),

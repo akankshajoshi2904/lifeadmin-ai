@@ -1,21 +1,33 @@
-
 from app.task_manager import (
     add_task,
-    get_tasks,
-    update_task_status,
-    update_task_details,
     clear_task_due_date,
     delete_task,
+    get_tasks,
+    update_task_details,
+    update_task_status,
 )
 
 
-def create_task_tool(title, due_date=None, priority="Low", session_id=None):
+def create_task_tool(
+    title,
+    due_date=None,
+    priority="Medium",
+    session_id=None,
+    due_time=None,
+    category=None,
+    notes=None,
+    priority_source="user",
+):
     """Create a task belonging to the current session."""
     return add_task(
         title=title,
         due_date=due_date,
         priority=priority,
         session_id=session_id,
+        due_time=due_time,
+        category=category,
+        notes=notes,
+        priority_source=priority_source,
     )
 
 
@@ -49,6 +61,10 @@ def update_task_tool(
     due_date=None,
     priority=None,
     status=None,
+    due_time=None,
+    category=None,
+    notes=None,
+    priority_source=None,
 ):
     """Update selected fields of a task belonging to the current session."""
     return update_task_details(
@@ -58,6 +74,10 @@ def update_task_tool(
         due_date=due_date,
         priority=priority,
         status=status,
+        due_time=due_time,
+        category=category,
+        notes=notes,
+        priority_source=priority_source,
     )
 
 
